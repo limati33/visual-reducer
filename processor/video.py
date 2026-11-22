@@ -2,6 +2,8 @@ import cv2
 import numpy as np
 import os
 import time
+import gc
+import inspect
 import subprocess # для запуска FFmpeg
 from sklearn.cluster import MiniBatchKMeans
 from utils.input_utils import print_progress
@@ -34,25 +36,32 @@ def _human_size(bytes_val):
 
 
 # ---- Вспомогательные функции для режима/цепочек эффектов ----
-def apply_mode_sequence(img_in, mode_item, w, h, out_dir, base_name):
+def _call_effect(fn, img, w, h, out_dir, base_name, palette):
+    """Вызывает эффект; palette передаётся только тем, кто её принимает (как в single_image)."""
+    sig = inspect.signature(fn)
+    accepts_palette = 'palette' in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+    if accepts_palette:
+        return fn(img, w, h, out_dir, base_name, palette=palette)
+    return fn(img, w, h, out_dir, base_name)
+
+
+def apply_mode_sequence(img_in, mode_item, w, h, out_dir, base_name, palette=None):
     """
-    Применяет один режим (int) или последовательность режимов (tuple/list) по порядку.
-    Возвращает итоговый кадр (np.uint8) или список (если эффект вернул список).
+    Применяет один режим (int) или цепочку (tuple/list). Кадр — RGB uint8.
+    out_dir для видео обычно None: эффекты не должны писать файлы на каждый кадр.
     """
-    img = img_in
     if isinstance(mode_item, int):
-        fn = get_effect(mode_item)
-        return fn(img, w, h, out_dir, base_name)
+        return _call_effect(get_effect(mode_item), img_in, w, h, out_dir, base_name, palette)
 
     if isinstance(mode_item, (list, tuple)):
+        img = img_in
         for m in mode_item:
-            fn = get_effect(m)
-            img = fn(img, w, h, out_dir, base_name)
+            img = _call_effect(get_effect(m), img, w, h, out_dir, base_name, palette)
             if isinstance(img, list):
                 return img
         return img
 
-    # некорректный тип — просто возвращаем исходник
     return img_in
 
 
@@ -103,7 +112,7 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
     print(f"Размер: {orig_w}x{orig_h} -> {new_w}x{new_h}")
 
     # --- ЭТАП 1: Подбор / обучение палитры (если n_colors == None — авто) ---
-    print_progress(10, prefix="Анализ палитры... ")
+    print_progress(1, prefix="Анализ палитры... ")
 
     # Пытаемся взять кадр из середины; fallback — первый
     cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2 if total_frames > 0 else 0)
@@ -113,6 +122,9 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
         ret, sample_frame = cap.read()
     if not ret:
         raise IOError("Не удалось прочитать ни одного кадра для анализа палитры.")
+
+    # OpenCV читает BGR, а эффекты и палитра работают в RGB
+    sample_frame = cv2.cvtColor(sample_frame, cv2.COLOR_BGR2RGB)
 
     # ресайз образца
     if scale != 1.0:
@@ -177,6 +189,7 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
             if not ret:
                 break
             frame_start = time.time()
+            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
 
             # ресайз + blur
             if scale != 1.0:
@@ -191,7 +204,7 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
             quantized = palette[labels].reshape(frame.shape)
 
             # применяем эффект/цепочку эффектов
-            art_frame = apply_mode_sequence(quantized, mode, new_w, new_h, out_dir, f"frame_{processed_count}")
+            art_frame = apply_mode_sequence(quantized, mode, new_w, new_h, None, f"frame_{processed_count}", palette=palette)
 
             # если эффект вернул список — берем первый (или fallback)
             if isinstance(art_frame, list):
@@ -206,7 +219,9 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
             if art_frame.shape[1] != new_w or art_frame.shape[0] != new_h:
                 art_frame = cv2.resize(art_frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
 
-            out.write(art_frame)
+            if art_frame.ndim == 2:
+                art_frame = cv2.cvtColor(art_frame, cv2.COLOR_GRAY2RGB)
+            out.write(cv2.cvtColor(art_frame, cv2.COLOR_RGB2BGR))
             processed_count += 1
 
             # память
@@ -243,9 +258,11 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
     if os.path.exists(temp_path) and processed_count > 0:
         print(f"\n{YELLOW}--- ФИНАЛЬНОЕ СЖАТИЕ (FFmpeg) ---{RESET}")
         ffmpeg_command = [
-            'ffmpeg', '-i', temp_path,
+            'ffmpeg', '-i', temp_path, '-i', video_path,
+            '-map', '0:v:0', '-map', '1:a?',
             '-c:v', 'libx264', '-crf', '18',
             '-preset', 'fast', '-pix_fmt', 'yuv420p',
+            '-c:a', 'aac', '-shortest',
             out_path, '-y'
         ]
         try:

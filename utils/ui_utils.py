@@ -1,8 +1,9 @@
-import tkinter as tk
-from tkinter import filedialog
 from .logging_utils import log_error, CYAN, RESET
 
 def select_images_via_dialog(multi=True):
+    import tkinter as tk
+    from tkinter import filedialog
+    root = None
     try:
         root = tk.Tk()
         root.withdraw()
@@ -23,6 +24,7 @@ def select_images_via_dialog(multi=True):
             return [path] if path else []
     finally:
         try:
-            root.destroy()
+            if root is not None:
+                root.destroy()
         except:
             pass

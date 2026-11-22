@@ -38,15 +38,16 @@ def apply_ascii(img, w, h, out_dir, base_name):
             cv2.putText(bw_ascii, ch, (x, y),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.4, color_bgr, 1, cv2.LINE_AA)
 
-    bw_path = os.path.join(out_dir, f"{base_name}_ascii_bw.png")
-    Image.fromarray(bw_ascii).save(bw_path)
-    print(f" ASCII (ЧБ): {bw_path}")
+    if out_dir:
+        bw_path = os.path.join(out_dir, f"{base_name}_ascii_bw.png")
+        Image.fromarray(bw_ascii).save(bw_path)
+        print(f" ASCII (ЧБ): {bw_path}")
 
-    txt_path = os.path.join(out_dir, f"{base_name}_ascii.txt")
-    with open(txt_path, "w", encoding="utf-8") as f:
-        for i in range(new_h):
-            line = ''.join(ascii_chars[idx[i, j]] for j in range(new_w))
-            f.write(line + "\n")
-    print(f" ASCII-текст: {txt_path}")
+        txt_path = os.path.join(out_dir, f"{base_name}_ascii.txt")
+        with open(txt_path, "w", encoding="utf-8") as f:
+            for i in range(new_h):
+                line = ''.join(ascii_chars[idx[i, j]] for j in range(new_w))
+                f.write(line + "\n")
+        print(f" ASCII-текст: {txt_path}")
 
     return color_ascii

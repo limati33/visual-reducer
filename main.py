@@ -129,7 +129,12 @@ def main():
     max_mode = max(EFFECTS.keys())
     modes_input = input(f"{YELLOW}Тип эффекта (1–{max_mode} или 'all', можно комбинации '9+12'): {RESET}").strip()
     modes_list = parse_mode_list(modes_input, 1, max_mode)
+    # в нумерации эффектов могут быть пропуски — выкидываем несуществующие
+    def _valid(m):
+        return all(x in EFFECTS for x in (m if isinstance(m, (list, tuple)) else [m]))
+    modes_list = [m for m in modes_list if _valid(m)]
     if not modes_list:
+        print(f"{RED}Нет подходящих эффектов.{RESET}")
         return
 
     # --- Запуск обработки ---
