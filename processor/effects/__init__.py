@@ -44,9 +44,21 @@ from .mode_42_solarize import apply_solarize
 from .mode_43_engraving import apply_engraving
 from .mode_44_stringart import apply_stringart
 from .mode_45_emboss import apply_emboss
+from .mode_46_bubbles import apply_bubbles
 from .mode_47_delaunay import apply_delaunay
 from .mode_48_crossstitch import apply_crossstitch
+from .mode_49_vectorflat import apply_vectorflat
 from .mode_50_refraction import apply_refraction
+from .mode_51_isometric import apply_isometric
+from .mode_52_flow import apply_flow
+from .mode_53_oneline import apply_oneline
+from .mode_54_polarmosaic import apply_polarmosaic
+from .mode_55_dice import apply_dice
+from .mode_56_weave import apply_weave
+from .mode_57_jigsaw import apply_jigsaw
+from .mode_58_burst import apply_burst
+from .mode_59_patchwork import apply_patchwork
+from .mode_60_bynumbers import apply_bynumbers
 
 EFFECTS = {
     1: apply_poster,
@@ -94,9 +106,21 @@ EFFECTS = {
     43: apply_engraving,
     44: apply_stringart,
     45: apply_emboss,
+    46: apply_bubbles,
     47: apply_delaunay,
     48: apply_crossstitch,
-    50: apply_refraction
+    49: apply_vectorflat,
+    50: apply_refraction,
+    51: apply_isometric,
+    52: apply_flow,
+    53: apply_oneline,
+    54: apply_polarmosaic,
+    55: apply_dice,
+    56: apply_weave,
+    57: apply_jigsaw,
+    58: apply_burst,
+    59: apply_patchwork,
+    60: apply_bynumbers
 }
 
 
