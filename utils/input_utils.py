@@ -192,3 +192,62 @@ def parse_mode_list(text, min_v, max_v):
             continue
 
     return out
+
+def parse_frame_schedules(text, valid):
+    """
+    Разбор ввода для нового видеорежима («каждый кадр — свой эффект»).
+
+    Формат одного варианта: слоты через '+':
+        5            -> один эффект на все кадры
+        5+12+30      -> эффекты чередуются по кадрам
+        r            -> каждый кадр случайный эффект
+        r+r+r        -> тоже случайный на каждом кадре (длина цикла 3)
+        5+r+12       -> смесь фиксированных и случайных
+        3-6          -> диапазон = слоты 3+4+5+6
+        r3           -> три случайных слота (как r+r+r)
+        all          -> как 'r' (случайный из всех эффектов)
+    Несколько вариантов через запятую -> несколько отдельных видео.
+
+    valid — множество допустимых номеров эффектов.
+    Возвращает список FrameSchedule (или пустой список при ошибке ввода).
+    """
+    from processor.frame_schedule import FrameSchedule
+
+    valid = set(valid)
+    text = (text or "").strip().lower().replace(" ", "")
+    if not text:
+        return []
+
+    schedules = []
+    for part in [p for p in text.split(",") if p]:
+        slots, ok = [], True
+        for tok in [t for t in part.split("+") if t]:
+            if tok in ("r", "random", "all"):
+                slots.append(None)
+            elif tok.startswith("r") and tok[1:].isdigit():
+                slots.extend([None] * max(1, int(tok[1:])))
+            elif "-" in tok:
+                try:
+                    a, b = map(int, tok.split("-", 1))
+                    rng = [v for v in range(min(a, b), max(a, b) + 1) if v in valid]
+                    if not rng:
+                        raise ValueError
+                    slots.extend(rng if a <= b else rng[::-1])
+                except ValueError:
+                    ok = False
+                    break
+            else:
+                try:
+                    v = int(tok)
+                except ValueError:
+                    ok = False
+                    break
+                if v not in valid:
+                    ok = False
+                    break
+                slots.append(v)
+        if ok and slots:
+            schedules.append(FrameSchedule(slots, valid))
+        else:
+            print(f"{RED}Не понял вариант '{part}' — пропущен.{RESET}")
+    return schedules

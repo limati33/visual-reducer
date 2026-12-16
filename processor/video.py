@@ -2,7 +2,6 @@ import cv2
 import numpy as np
 import os
 import time
-import gc
 import inspect
 import subprocess # для запуска FFmpeg
 from sklearn.cluster import MiniBatchKMeans
@@ -15,6 +14,13 @@ from utils.logging_utils import (
 )
 from utils.palette_utils import save_palette_image
 from processor.effects import get_effect
+from processor.frame_schedule import FrameSchedule
+
+# Эффекты, которые устроены «по цветам палитры» (проходят по каждому цвету/области).
+# На сырых кадрах (режим «без ограничения цветов») они работают минуты на кадр,
+# поэтому ТОЛЬКО перед ними кадр быстро сводится к небольшому числу цветов.
+PALETTE_ONLY_EFFECTS = {35, 49, 58, 59, 60}
+NOLIMIT_FALLBACK_COLORS = 24
 
 # Доп. зависимости для контроля памяти (необязательная, graceful fallback)
 try:
@@ -36,8 +42,33 @@ def _human_size(bytes_val):
 
 
 # ---- Вспомогательные функции для режима/цепочек эффектов ----
-def _call_effect(fn, img, w, h, out_dir, base_name, palette):
-    """Вызывает эффект; palette передаётся только тем, кто её принимает (как в single_image)."""
+def _quick_quantize(img, k=NOLIMIT_FALLBACK_COLORS):
+    """Быстрое сведение кадра к k цветам (только для эффектов, требующих палитру)."""
+    flat = img.reshape(-1, 3)
+    step = max(1, flat.shape[0] // 20_000)
+    sample = flat[::step].astype(np.float32)
+    km = MiniBatchKMeans(n_clusters=min(k, len(sample)), batch_size=4096,
+                         random_state=0, n_init=1).fit(sample)
+    labels = km.predict(flat.astype(np.float32))
+    return np.uint8(km.cluster_centers_)[labels].reshape(img.shape)
+
+
+_warned_palette_only = set()
+
+
+def _call_effect(mode_num, img, w, h, out_dir, base_name, palette):
+    """
+    Вызывает эффект по номеру. palette передаётся только тем, кто её принимает.
+    Если палитры нет (режим «без ограничения цветов»), а эффект работает только
+    по цветам палитры — кадр перед ним сводится к небольшому числу цветов.
+    """
+    fn = get_effect(mode_num)
+    if palette is None and mode_num in PALETTE_ONLY_EFFECTS:
+        if mode_num not in _warned_palette_only:
+            _warned_palette_only.add(mode_num)
+            print(f"\n{YELLOW}Эффект {mode_num} ({EFFECT_NAMES.get(mode_num, '?')}) работает по цветам: "
+                  f"перед ним кадр сводится к {NOLIMIT_FALLBACK_COLORS} цветам.{RESET}")
+        img = _quick_quantize(img)
     sig = inspect.signature(fn)
     accepts_palette = 'palette' in sig.parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -52,12 +83,12 @@ def apply_mode_sequence(img_in, mode_item, w, h, out_dir, base_name, palette=Non
     out_dir для видео обычно None: эффекты не должны писать файлы на каждый кадр.
     """
     if isinstance(mode_item, int):
-        return _call_effect(get_effect(mode_item), img_in, w, h, out_dir, base_name, palette)
+        return _call_effect(mode_item, img_in, w, h, out_dir, base_name, palette)
 
     if isinstance(mode_item, (list, tuple)):
         img = img_in
         for m in mode_item:
-            img = _call_effect(get_effect(m), img, w, h, out_dir, base_name, palette)
+            img = _call_effect(m, img, w, h, out_dir, base_name, palette)
             if isinstance(img, list):
                 return img
         return img
@@ -66,7 +97,9 @@ def apply_mode_sequence(img_in, mode_item, w, h, out_dir, base_name, palette=Non
 
 
 def format_mode_tag(mode_item):
-    """Возвращает короткую метку для имени папки: m9 или m9+12"""
+    """Возвращает короткую метку для имени папки: m9 или m9+12 или alt-5+r+12"""
+    if isinstance(mode_item, FrameSchedule):
+        return mode_item.tag()
     if isinstance(mode_item, (list, tuple)):
         return "m" + "+".join(str(int(m)) for m in mode_item)
     return "m" + str(int(mode_item))
@@ -74,6 +107,8 @@ def format_mode_tag(mode_item):
 
 def format_effect_name(mode_item):
     """Человекочитаемое имя для отчёта: 'Пластик + Свеча'"""
+    if isinstance(mode_item, FrameSchedule):
+        return "Эффект на каждый кадр: " + mode_item.describe(EFFECT_NAMES)
     if isinstance(mode_item, (list, tuple)):
         return " + ".join(EFFECT_NAMES.get(int(m), f"Эффект{m}") for m in mode_item)
     return EFFECT_NAMES.get(int(mode_item), f"Эффект{mode_item}")
@@ -86,7 +121,8 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
 
     # Формирование тега режима / имени папки
     mode_tag = format_mode_tag(mode)
-    effect_name_tag = f"_c{n_colors}_b{blur_strength}_{mode_tag}"
+    colors_label = "nolimit" if n_colors is None else n_colors
+    effect_name_tag = f"_c{colors_label}_b{blur_strength}_{mode_tag}"
     out_dir = os.path.join(OUTPUT_DIR, f"{base_name}_{timestamp}{effect_name_tag}_VIDEO")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -111,69 +147,47 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
     print(f"\n{YELLOW}Обработка видео: {total_frames} кадров, {fps:.2f} FPS{RESET}")
     print(f"Размер: {orig_w}x{orig_h} -> {new_w}x{new_h}")
 
-    # --- ЭТАП 1: Подбор / обучение палитры (если n_colors == None — авто) ---
-    print_progress(1, prefix="Анализ палитры... ")
-
-    # Пытаемся взять кадр из середины; fallback — первый
-    cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2 if total_frames > 0 else 0)
-    ret, sample_frame = cap.read()
-    if not ret:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        ret, sample_frame = cap.read()
-    if not ret:
-        raise IOError("Не удалось прочитать ни одного кадра для анализа палитры.")
-
-    # OpenCV читает BGR, а эффекты и палитра работают в RGB
-    sample_frame = cv2.cvtColor(sample_frame, cv2.COLOR_BGR2RGB)
-
-    # ресайз образца
-    if scale != 1.0:
-        sample_frame = cv2.resize(sample_frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-    # Если n_colors == None — автоматически определяем по выборке (как в process_single)
+    # --- ЭТАП 1: палитра (только если число цветов ограничено) ---
+    kmeans = None
+    palette = None
     if n_colors is None:
-        flat = sample_frame.reshape(-1, 3)
-        total_pixels = flat.shape[0]
-        sample_limit = 200_000
-        if total_pixels > sample_limit:
-            rng = np.random.default_rng(42)
-            idx = rng.choice(total_pixels, size=sample_limit, replace=False)
-            sample = flat[idx]
-            sample_size = sample_limit
-        else:
-            sample = flat
-            sample_size = total_pixels
+        print(f"{YELLOW}Без ограничения цветов: кадры идут в эффекты как есть, без квантования.{RESET}")
+    else:
+        print_progress(1, prefix="Анализ палитры... ")
 
+        # Пытаемся взять кадр из середины; fallback — первый
+        cap.set(cv2.CAP_PROP_POS_FRAMES, total_frames // 2 if total_frames > 0 else 0)
+        ret, sample_frame = cap.read()
+        if not ret:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            ret, sample_frame = cap.read()
+        if not ret:
+            raise IOError("Не удалось прочитать ни одного кадра для анализа палитры.")
+
+        # OpenCV читает BGR, а эффекты и палитра работают в RGB
+        sample_frame = cv2.cvtColor(sample_frame, cv2.COLOR_BGR2RGB)
+        if scale != 1.0:
+            sample_frame = cv2.resize(sample_frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        # Обучаем KMeans один раз (палитра для всего видео)
+        pixels = sample_frame.reshape(-1, 3).astype(np.float32)
         try:
-            unique_colors = np.unique(sample, axis=0)
-            unique_count = unique_colors.shape[0]
-        except Exception:
-            tuples = [tuple(c) for c in sample]
-            unique_count = len(set(tuples))
-            unique_colors = None
-
-        max_allowed = 128
-        n_colors_auto = max(1, min(unique_count, max_allowed))
-        print(f"{YELLOW}Авто-режим (video): по выборке {sample_size} пикселей найдено ~{unique_count} уник. цветов; будет использовано {n_colors_auto}.{RESET}")
-        n_colors = n_colors_auto
-
-        # очистка
-        del flat, sample
-        if 'unique_colors' in locals():
-            del unique_colors
-        gc.collect()
-
-    # Обучаем KMeans один раз (палитра для всего видео)
-    pixels = sample_frame.reshape(-1, 3).astype(np.float32)
-    try:
-        kmeans = MiniBatchKMeans(n_clusters=n_colors, batch_size=100_000, random_state=42, n_init='auto')
-    except TypeError:
-        kmeans = MiniBatchKMeans(n_clusters=n_colors, batch_size=100_000, random_state=42, n_init=3)
-    kmeans.fit(pixels)
-    palette = np.uint8(kmeans.cluster_centers_)
+            kmeans = MiniBatchKMeans(n_clusters=n_colors, batch_size=100_000, random_state=42, n_init='auto')
+        except TypeError:
+            kmeans = MiniBatchKMeans(n_clusters=n_colors, batch_size=100_000, random_state=42, n_init=3)
+        kmeans.fit(pixels)
+        palette = np.uint8(kmeans.cluster_centers_)
 
     # Возвращаемся в начало
     cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+    # Режим «эффект на каждый кадр»
+    schedule = mode if isinstance(mode, FrameSchedule) else None
+    if schedule is not None:
+        schedule.reset()
+        print(f"{YELLOW}Эффекты по кадрам: {schedule.describe(EFFECT_NAMES)}{RESET}")
+    frame_log = []          # (номер кадра, номер эффекта или 0 при сбое)
+    failed_effects = set()
 
     # --- ЭТАП 2: Покадровая обработка ---
     start_time = time.time()
@@ -198,13 +212,36 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
                 k = int((blur_strength * 2 + 1)) | 1
                 frame = cv2.GaussianBlur(frame, (k, k), 0)
 
-            # квантование через заранее обученную палитру
-            frame_pixels = frame.reshape(-1, 3).astype(np.float32)
-            labels = kmeans.predict(frame_pixels)
-            quantized = palette[labels].reshape(frame.shape)
+            # квантование через заранее обученную палитру (если цвета ограничены)
+            if kmeans is not None:
+                frame_pixels = frame.reshape(-1, 3).astype(np.float32)
+                labels = kmeans.predict(frame_pixels)
+                quantized = palette[labels].reshape(frame.shape)
+            else:
+                quantized = frame
+
+            # эффект этого кадра: один и тот же или по расписанию
+            if schedule is not None:
+                frame_mode = schedule.pick(processed_count)
+            else:
+                frame_mode = mode
 
             # применяем эффект/цепочку эффектов
-            art_frame = apply_mode_sequence(quantized, mode, new_w, new_h, None, f"frame_{processed_count}", palette=palette)
+            if schedule is not None:
+                try:
+                    art_frame = apply_mode_sequence(quantized, frame_mode, new_w, new_h, None,
+                                                    f"frame_{processed_count}", palette=palette)
+                    frame_log.append((processed_count, frame_mode))
+                except Exception as e:       # один сбойный эффект не должен губить всё видео
+                    if frame_mode not in failed_effects:
+                        failed_effects.add(frame_mode)
+                        print(f"\n{YELLOW}Эффект {frame_mode} дал ошибку ({type(e).__name__}: {e}) — "
+                              f"такие кадры остаются без эффекта.{RESET}")
+                    art_frame = quantized
+                    frame_log.append((processed_count, 0))
+            else:
+                art_frame = apply_mode_sequence(quantized, frame_mode, new_w, new_h, None,
+                                                f"frame_{processed_count}", palette=palette)
 
             # если эффект вернул список — берем первый (или fallback)
             if isinstance(art_frame, list):
@@ -265,17 +302,33 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
             '-c:a', 'aac', '-shortest',
             out_path, '-y'
         ]
+        raw_path = os.path.join(out_dir, f"{base_name}_processed_raw.avi")
         try:
             print("Запуск FFmpeg...")
-            subprocess.run(ffmpeg_command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            res = subprocess.run(ffmpeg_command, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.PIPE, text=True, errors="replace")
+            if res.returncode != 0 and not (res.stderr or "").strip().startswith("Error opening"):
+                # частая причина — звук (нет/битая дорожка): пробуем без него
+                print(f"{YELLOW}FFmpeg с ошибкой, пробуем без звука...{RESET}")
+                cmd2 = ['ffmpeg', '-i', temp_path, '-c:v', 'libx264', '-crf', '18',
+                        '-preset', 'fast', '-pix_fmt', 'yuv420p', out_path, '-y']
+                res2 = subprocess.run(cmd2, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, text=True, errors="replace")
+                if res2.returncode == 0:
+                    res = res2
+                else:
+                    res.stderr = (res.stderr or "") + "\n--- без звука ---\n" + (res2.stderr or "")
+            if res.returncode != 0:
+                tail = "\n".join((res.stderr or "").strip().splitlines()[-25:])
+                raise RuntimeError(f"FFmpeg код {res.returncode}:\n{tail}")
             print(f"{GREEN}Сжатие завершено! Итоговый файл: {out_path}{RESET}")
             os.remove(temp_path)
-        except FileNotFoundError:
-            log_error("FFmpeg не найден. Сжатие невозможно.", "Установите FFmpeg и добавьте в PATH.", None, n_colors, blur_strength, mode)
-            os.rename(temp_path, out_path)
-        except subprocess.CalledProcessError as e:
-            log_error("Ошибка при выполнении FFmpeg.", str(e), None, n_colors, blur_strength, mode)
-            os.rename(temp_path, out_path)
+        except FileNotFoundError as e:
+            log_error("FFmpeg не найден. Сжатие невозможно. Установите FFmpeg и добавьте в PATH.", e, video_path, n_colors, blur_strength, mode)
+            os.replace(temp_path, raw_path); out_path = raw_path
+        except Exception as e:
+            log_error("Ошибка при выполнении FFmpeg (подробности ниже). Несжатое видео сохранено как *_processed_raw.avi", e, video_path, n_colors, blur_strength, mode)
+            os.replace(temp_path, raw_path); out_path = raw_path
 
     # финальный размер/битрейт
     final_size = None
@@ -289,15 +342,26 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
             final_size = None
             bitrate_kbps = None
 
-    # сохраняем палитру и отчёт
-    palette_path = save_palette_image(palette, f"{base_name}_palette", out_dir)
+    # сохраняем палитру (если она есть), журнал эффектов и отчёт
+    palette_path = save_palette_image(palette, f"{base_name}_palette", out_dir) if palette is not None else None
+
+    frames_log_path = None
+    usage = {}
+    if schedule is not None and frame_log:
+        frames_log_path = os.path.join(out_dir, f"{base_name}_frames.txt")
+        with open(frames_log_path, "w", encoding="utf-8") as lf:
+            lf.write("кадр\tэффект\tназвание\n")
+            for fi, em in frame_log:
+                nm = "без эффекта (сбой)" if em == 0 else EFFECT_NAMES.get(em, f"Эффект{em}")
+                lf.write(f"{fi}\t{em}\t{nm}\n")
+                usage[em] = usage.get(em, 0) + 1
 
     report_path = os.path.join(out_dir, f"{base_name}_report.txt")
     with open(report_path, "w", encoding="utf-8") as f:
         f.write("=== Минималистичный арт-генератор (ВИДЕО) ===\n")
         f.write(f"Исходный файл: {video_path}\n")
         f.write(f"Дата: {time.strftime('%Y-%m-%d %H:%M:%S')}\n\n")
-        f.write(f"Количество цветов: {n_colors}\n")
+        f.write(f"Количество цветов: {'без ограничения' if n_colors is None else n_colors}\n")
         f.write(f"Масштаб: {scale}\n")
         f.write(f"Размытие: {blur_strength}\n")
         f.write(f"Тип: {format_effect_name(mode)} ({mode_tag})\n")
@@ -317,11 +381,24 @@ def process_video(video_path, n_colors, scale, blur_strength, mode):
         else:
             f.write("Прибл. битрейт: N/A kbit/s\n\n")
 
-        f.write("Палитра (RGB):\n")
-        for color in palette:
-            f.write(f" {tuple(int(c) for c in color)}\n")
+        if usage:
+            f.write("Использование эффектов по кадрам:\n")
+            for em, cnt in sorted(usage.items(), key=lambda kv: -kv[1]):
+                nm = "без эффекта (сбой)" if em == 0 else EFFECT_NAMES.get(em, f"Эффект{em}")
+                f.write(f" {em:>2} {nm}: {cnt}\n")
+            f.write("\n")
+
+        if palette is not None:
+            f.write("Палитра (RGB):\n")
+            for color in palette:
+                f.write(f" {tuple(int(c) for c in color)}\n")
+        else:
+            f.write("Палитра: не использовалась (без ограничения цветов)\n")
 
     print(f"\n{GREEN}Готово!{RESET}")
     print(f" Результат: {out_path}")
-    print(f" Палитра: {palette_path}")
+    if palette_path:
+        print(f" Палитра: {palette_path}")
+    if frames_log_path:
+        print(f" Журнал эффектов по кадрам: {frames_log_path}")
     print(f" Отчёт: {report_path}")
